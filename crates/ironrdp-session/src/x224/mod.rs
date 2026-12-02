@@ -1,6 +1,7 @@
 use ironrdp_bulk::BulkCompressor;
 use ironrdp_core::{Decode as _, MonotonicInstant, ReadCursor, WriteBuf, decode};
 use ironrdp_dvc::{DrdynvcClient, DvcClientProcessor, DynamicChannelMut, DynamicChannelRef};
+use ironrdp_pdu::crypto::standard_security::SecurityContext;
 use ironrdp_pdu::gcc::{ChannelName, ChannelOptions, Monitor};
 use ironrdp_pdu::mcs::{DisconnectProviderUltimatum, DisconnectReason, McsMessage, SendDataIndicationCtx};
 use ironrdp_pdu::rdp::autodetect::{AutoDetectReqPdu, AutoDetectRequest, AutoDetectRspPdu};
@@ -134,6 +135,7 @@ pub struct Processor {
     message_channel_id: Option<u16>,
     share_id: u32,
     auto_detect: AutoDetectResponder,
+    security: Option<SecurityContext>,
 }
 
 impl Processor {
@@ -151,6 +153,28 @@ impl Processor {
             message_channel_id,
             share_id,
             auto_detect: AutoDetectResponder::default(),
+            security: None,
+        }
+    }
+
+    /// Protects every outgoing frame with Standard RDP Security (RC4, [MS-RDPBCGR] 5.3).
+    ///
+    /// Incoming frames must be unprotected by the caller before they are processed
+    /// (`SecurityContext::unseal_frame`), as `ActiveStage::process` does.
+    pub fn set_security_context(&mut self, security: Option<SecurityContext>) {
+        self.security = security;
+    }
+
+    /// Protects frames of this processor's output when Standard RDP Security with RC4 is in effect.
+    ///
+    /// `has_security_header` tells whether the user data of the frames already starts with a
+    /// Basic Security Header.
+    fn seal(&self, frames: Vec<u8>, has_security_header: bool) -> SessionResult<Vec<u8>> {
+        match &self.security {
+            Some(security) => security
+                .seal_frames(&frames, has_security_header)
+                .map_err(|source| SessionError::custom("standard RDP security", source)),
+            None => Ok(frames),
         }
     }
 
@@ -191,13 +215,15 @@ impl Processor {
             .get_channel_id_by_type::<C>()
             .ok_or_else(|| reason_err!("SVC", "channel not found"))?;
 
-        process_svc_messages(
+        let frames = process_svc_messages(
             messages.into(),
             channel_id,
             self.user_channel_id,
             self.static_channels.maximum_chunk_size(),
             self.static_channels.get_by_channel_id(channel_id),
-        )
+        )?;
+
+        self.seal(frames, false)
     }
 
     /// Completes an SVC request for a runtime-defined channel name.
@@ -211,13 +237,15 @@ impl Processor {
             .get_channel_id_by_channel_name(channel_name)
             .ok_or_else(|| reason_err!("SVC", "channel not found"))?;
 
-        process_svc_messages(
+        let frames = process_svc_messages(
             messages,
             channel_id,
             self.user_channel_id,
             self.static_channels.maximum_chunk_size(),
             self.static_channels.get_by_channel_id(channel_id),
-        )
+        )?;
+
+        self.seal(frames, false)
     }
 
     pub fn get_dvc<T: DvcClientProcessor + 'static>(&self) -> Option<DynamicChannelRef<'_, T>> {
@@ -276,14 +304,17 @@ impl Processor {
             let maximum_chunk_size = self.static_channels.maximum_chunk_size();
             if let Some(svc) = self.static_channels.get_by_channel_id_mut(channel_id) {
                 let response_pdus = svc.process(data_ctx.user_data).map_err(SessionError::pdu)?;
-                process_svc_messages(
+                // A Send Data Request carries the client's own MCS user ID; the indication's
+                // initiator is the server's. Windows XP drops channel data sent with the latter.
+                let frames = process_svc_messages(
                     response_pdus,
                     channel_id,
-                    data_ctx.initiator_id,
+                    self.user_channel_id,
                     maximum_chunk_size,
                     Some(&*svc),
-                )
-                .map(|data| vec![ProcessorOutput::ResponseFrame(data)])
+                )?;
+
+                Ok(vec![ProcessorOutput::ResponseFrame(self.seal(frames, false)?)])
             } else {
                 Err(reason_err!("X224", "unexpected channel received: ID {channel_id}"))
             }
@@ -333,6 +364,20 @@ impl Processor {
                     "X224",
                     "invalid concatenated Share Control PDU length: {total_length}"
                 ));
+            }
+
+            // Windows XP sends a header-only Server Deactivate All PDU (totalLength and pduType,
+            // no pduSource) after logon, before reactivating with a new Demand Active.
+            if total_length < 6 {
+                let pdu_type = data.get(offset + 2..offset + 4).map(|b| u16::from_le_bytes([b[0], b[1]]) & 0x000f);
+                offset += total_length;
+                if pdu_type == Some(0x0006) {
+                    debug!(remaining = data.len() - offset, "Short Server Deactivate All PDU");
+                    outputs.push(ProcessorOutput::DeactivateAll);
+                    return Ok(outputs);
+                }
+                debug!("Ignoring Share Control PDU shorter than its header");
+                continue;
             }
 
             let part_ctx = SendDataIndicationCtx {
@@ -593,7 +638,9 @@ impl Processor {
             &mut frame,
         )
         .map_err(SessionError::encode)?;
-        Ok(vec![ProcessorOutput::ResponseFrame(frame.into_inner())])
+        Ok(vec![ProcessorOutput::ResponseFrame(
+            self.seal(frame.into_inner(), true)?,
+        )])
     }
 
     /// Encodes an Initiate Multitransport Response on the MCS message channel.
@@ -608,11 +655,27 @@ impl Processor {
         let mut frame = WriteBuf::new();
         ironrdp_pdu::mcs::encode_send_data_request(self.user_channel_id, message_channel_id, response, &mut frame)
             .map_err(SessionError::encode)?;
-        Ok(frame.into_inner())
+        self.seal(frame.into_inner(), true)
     }
 
     /// Send a pdu on the static global channel. Typically used to send input events
     pub fn encode_static(&self, output: &mut WriteBuf, pdu: ShareDataPdu) -> SessionResult<usize> {
+        if self.security.is_some() {
+            let mut plain = WriteBuf::new();
+            ironrdp_pdu::rdp::headers::encode_share_data(
+                self.user_channel_id,
+                self.io_channel_id,
+                self.share_id,
+                pdu,
+                &mut plain,
+            )
+            .map_err(SessionError::encode)?;
+
+            let sealed = self.seal(plain.into_inner(), false)?;
+            output.write_slice(&sealed);
+            return Ok(sealed.len());
+        }
+
         let written = ironrdp_pdu::rdp::headers::encode_share_data(
             self.user_channel_id,
             self.io_channel_id,

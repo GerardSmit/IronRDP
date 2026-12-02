@@ -11,6 +11,7 @@ pub mod credssp;
 mod entra;
 mod license_exchange;
 mod server_name;
+mod standard_security;
 
 use core::any::Any;
 use core::fmt;
@@ -22,6 +23,7 @@ use ironrdp_pdu::rdp::capability_sets::{self, BitmapCodecs};
 use ironrdp_pdu::rdp::client_info::{self, PerformanceFlags, TimezoneInfo};
 use ironrdp_pdu::x224::X224;
 use ironrdp_pdu::{PduHint, gcc, x224};
+pub use ironrdp_pdu::crypto::standard_security::{LegacySecurityInfo, SecurityContext, SecurityError};
 pub use sspi;
 
 pub use self::channel_connection::{ChannelConnectionSequence, ChannelConnectionState};
@@ -237,13 +239,27 @@ pub struct Config {
     /// Allow Standard RDP Security (`PROTOCOL_RDP`, empty X.224 flags).
     ///
     /// When both [`enable_tls`](Self::enable_tls) and [`enable_credssp`](Self::enable_credssp) are
-    /// `false`, the connector would otherwise advertise no enhanced protocols. IronRDP only supports
-    /// the `ENCRYPTION_LEVEL_NONE` variant of standard RDP security (no RC4 Security Exchange), which
-    /// is appropriate for trusted local transports such as Windows Sandbox named pipes — not for
-    /// ordinary TCP sessions.
+    /// `false`, the connector would otherwise advertise no enhanced protocols. Standard RDP Security
+    /// is then the only protocol left, and the connector advertises the 40, 56 and 128-bit RC4
+    /// encryption methods in its Client Security Data. FIPS 140-1 encryption is not supported.
     ///
-    /// Defaults should stay `false`. Enable this only for known-local paths that opt in explicitly
-    /// (e.g. `Transport::NamedPipe`).
+    /// When enhanced protocols are enabled too, the server picks: it may select TLS or CredSSP as
+    /// usual, or fall back to Standard RDP Security, which is all that servers up to Windows XP and
+    /// Windows Server 2003 offer.
+    ///
+    /// Standard RDP Security is weak: RC4 with at most 128-bit keys, no server authentication
+    /// beyond a certificate anybody can forge for a proprietary certificate (its signing key is
+    /// public), and no protection against active attackers. When the server selects an encryption
+    /// method, its RSA public key is available from
+    /// [`ClientConnector::legacy_server_public_key`] before any credential is sent, so that the
+    /// caller can pin the server identity. The negotiated protection is reported in
+    /// [`ConnectionResult::legacy_security`].
+    ///
+    /// A server that selects no encryption (`ENCRYPTION_LEVEL_NONE`), such as one behind a Windows
+    /// Sandbox named pipe, is accepted as well and gives a plain session.
+    ///
+    /// Defaults should stay `false`. Enable this only when the target requires it, or for known-local
+    /// paths that opt in explicitly (e.g. `Transport::NamedPipe`).
     pub enable_standard_rdp_security: bool,
     pub credentials: Credentials,
     pub domain: Option<String>,

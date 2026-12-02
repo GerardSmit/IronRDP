@@ -1,5 +1,6 @@
 use core::mem;
 
+use ironrdp_pdu::crypto::standard_security::SecurityContext;
 use ironrdp_pdu::rdp;
 use ironrdp_pdu::rdp::capability_sets::{
     CapabilitySet, InputFlags, Rail, RailSupportLevel, WindowList, WindowSupportLevel,
@@ -34,6 +35,8 @@ pub struct ConnectionActivationSequence {
     // here (rather than duplicated into every state variant).
     io_channel_id: u16,
     user_channel_id: u16,
+    // Set by the factory only: the connector protects the PDUs of its own sequence itself.
+    security: Option<SecurityContext>,
 }
 
 impl ConnectionActivationSequence {
@@ -47,6 +50,7 @@ impl ConnectionActivationSequence {
             config,
             io_channel_id,
             user_channel_id,
+            security: None,
         }
     }
 
@@ -84,6 +88,7 @@ pub struct ConnectionActivationFactory {
     io_channel_id: u16,
     user_channel_id: u16,
     multitransport_soft_sync: bool,
+    security: Option<SecurityContext>,
 }
 
 impl ConnectionActivationFactory {
@@ -93,7 +98,13 @@ impl ConnectionActivationFactory {
             io_channel_id,
             user_channel_id,
             multitransport_soft_sync: false,
+            security: None,
         }
+    }
+
+    pub(crate) fn with_security_context(mut self, security: Option<SecurityContext>) -> Self {
+        self.security = security;
+        self
     }
 
     pub(crate) fn with_multitransport_soft_sync(mut self, multitransport_soft_sync: bool) -> Self {
@@ -116,7 +127,10 @@ impl ConnectionActivationFactory {
     /// Produces a fresh [`ConnectionActivationSequence`] in the initial `CapabilitiesExchange` state.
     #[must_use]
     pub fn create(&self) -> ConnectionActivationSequence {
-        ConnectionActivationSequence::new(self.config.clone(), self.io_channel_id, self.user_channel_id)
+        let mut sequence =
+            ConnectionActivationSequence::new(self.config.clone(), self.io_channel_id, self.user_channel_id);
+        sequence.security = self.security.clone();
+        sequence
     }
 }
 
@@ -138,6 +152,21 @@ impl Sequence for ConnectionActivationSequence {
     }
 
     fn step(
+        &mut self,
+        input: &[u8],
+        received_at: Option<MonotonicInstant>,
+        output: &mut ironrdp_core::WriteBuf,
+    ) -> ConnectorResult<Written> {
+        let security = self.security.clone();
+
+        crate::standard_security::step_with_security(security.as_ref(), false, input, output, |input, output| {
+            self.step_unsealed(input, received_at, output)
+        })
+    }
+}
+
+impl ConnectionActivationSequence {
+    fn step_unsealed(
         &mut self,
         input: &[u8],
         received_at: Option<MonotonicInstant>,

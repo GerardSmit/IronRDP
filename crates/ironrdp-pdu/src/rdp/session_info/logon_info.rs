@@ -73,15 +73,14 @@ impl<'de> Decode<'de> for LogonInfoVersion1 {
             return Err(invalid_field_err!("domainNameSize", "invalid domain name size", in: src));
         }
 
-        let domain_name =
-            utils::decode_string(src.read_slice(DOMAIN_NAME_SIZE_V1), utils::CharacterSet::Unicode, false)?;
+        let domain_name = utils::decode_fixed_utf16(src.read_slice(DOMAIN_NAME_SIZE_V1));
 
         let user_name_size: usize = cast_length!("userNameSize", src.read_u32(), in: src)?;
         if user_name_size > USER_NAME_SIZE_V1 {
             return Err(invalid_field_err!("userNameSize", "invalid user name size", in: src));
         }
 
-        let user_name = utils::decode_string(src.read_slice(USER_NAME_SIZE_V1), utils::CharacterSet::Unicode, false)?;
+        let user_name = utils::decode_fixed_utf16(src.read_slice(USER_NAME_SIZE_V1));
 
         let session_id = src.read_u32();
 

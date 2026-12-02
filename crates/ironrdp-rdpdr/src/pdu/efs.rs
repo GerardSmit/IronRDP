@@ -81,7 +81,9 @@ impl VersionAndIdPdu {
 
         Ok(Self {
             version_major: VERSION_MAJOR,
-            version_minor: VERSION_MINOR_13,
+            // An older server (Windows XP announces 0x0006) gets its own minor version back, as
+            // mstsc and FreeRDP do; it ignores a device announce from a client claiming a newer one.
+            version_minor: VERSION_MINOR_13.min(req.version_minor),
             client_id: if req.version_minor < VERSION_MINOR_12 {
                 legacy_client_id
             } else {
@@ -1328,11 +1330,11 @@ impl DeviceAnnounceHeader {
         Self {
             device_type: DeviceType::Filesystem,
             device_id,
-            // With DRIVE_CAPABILITY_VERSION_02, DeviceData contains the complete
-            // null-terminated Unicode name. The field remains mandatory even
-            // though the server ignores it when DeviceDataLength is nonzero.
+            // DeviceData carries the drive's name. MS-RDPEFS describes it as Unicode with
+            // DRIVE_CAPABILITY_VERSION_02, but mstsc, FreeRDP and rdesktop send the name as
+            // null-terminated ASCII, which every server version accepts.
             preferred_dos_name: PreferredDosName::for_drive(&name),
-            device_data: utf16le_with_nul(&name),
+            device_data: ascii_with_nul(&name),
         }
     }
 
@@ -1576,6 +1578,12 @@ impl DeviceAnnounceHeader {
     fn size(&self) -> usize {
         Self::FIXED_PART_SIZE + self.device_data.len()
     }
+}
+
+fn ascii_with_nul(name: &str) -> Vec<u8> {
+    let mut data: Vec<u8> = name.chars().map(|c| if c.is_ascii() && c != '\0' { c as u8 } else { b'_' }).collect();
+    data.push(0);
+    data
 }
 
 fn utf16le_with_nul(s: &str) -> Vec<u8> {

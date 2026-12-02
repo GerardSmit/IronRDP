@@ -131,6 +131,17 @@ pub fn read_string_from_cursor(
     Ok(result.trim_end_matches('\0').into())
 }
 
+/// A UTF-16 string in a fixed-size slot, up to its first NUL. Windows XP leaves uninitialised
+/// memory after the terminator, so anything past it is ignored and invalid units are replaced.
+pub fn decode_fixed_utf16(src: &[u8]) -> String {
+    let units: Vec<u16> = src
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .take_while(|unit| *unit != 0)
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
 pub fn decode_string(src: &[u8], character_set: CharacterSet, read_null_terminator: bool) -> DecodeResult<String> {
     read_string_from_cursor(&mut ReadCursor::new(src), character_set, read_null_terminator)
 }

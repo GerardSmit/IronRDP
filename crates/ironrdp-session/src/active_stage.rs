@@ -9,9 +9,11 @@ use ironrdp_dvc::{DrdynvcClient, DvcClientProcessor, DvcMessageBatch, DynamicCha
 use ironrdp_egfx::client::GraphicsPipelineClient;
 use ironrdp_egfx::compositor::WindowUpdate;
 use ironrdp_graphics::pointer::DecodedPointer;
+use ironrdp_pdu::crypto::standard_security::SecurityContext;
 use ironrdp_pdu::gcc::{ChannelName, Monitor};
 use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle, Rectangle as _};
 use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent};
+use ironrdp_pdu::input::{InputEvent, InputEventPdu};
 use ironrdp_pdu::rdp::autodetect::AutoDetectRequest;
 use ironrdp_pdu::rdp::capability_sets::WindowSupportLevel;
 use ironrdp_pdu::rdp::client_info::CompressionType;
@@ -34,6 +36,49 @@ use crate::fast_path::UpdateKind;
 use crate::image::DecodedImage;
 use crate::{SessionError, SessionErrorExt as _, SessionResult, fast_path, x224};
 
+fn slow_path_input_event(event: &FastPathInputEvent) -> Option<InputEvent> {
+    use ironrdp_pdu::input::fast_path::KeyboardFlags as FastFlags;
+    use ironrdp_pdu::input::scan_code::KeyboardFlags as ScanFlags;
+    use ironrdp_pdu::input::sync::SyncToggleFlags;
+    use ironrdp_pdu::input::unicode::KeyboardFlags as UnicodeFlags;
+    use ironrdp_pdu::input::{ScanCodePdu, SyncPdu, UnicodePdu};
+
+    Some(match event {
+        FastPathInputEvent::KeyboardEvent(flags, code) => {
+            let mut slow = if flags.contains(FastFlags::RELEASE) {
+                ScanFlags::RELEASE
+            } else {
+                ScanFlags::empty()
+            };
+            if flags.contains(FastFlags::EXTENDED) {
+                slow |= ScanFlags::EXTENDED;
+            }
+            if flags.contains(FastFlags::EXTENDED1) {
+                slow |= ScanFlags::EXTENDED_1;
+            }
+            InputEvent::ScanCode(ScanCodePdu {
+                flags: slow,
+                key_code: u16::from(*code),
+            })
+        }
+        FastPathInputEvent::UnicodeKeyboardEvent(flags, code) => InputEvent::Unicode(UnicodePdu {
+            flags: if flags.contains(FastFlags::RELEASE) {
+                UnicodeFlags::RELEASE
+            } else {
+                UnicodeFlags::empty()
+            },
+            unicode_code: *code,
+        }),
+        FastPathInputEvent::MouseEvent(pdu) => InputEvent::Mouse(*pdu),
+        FastPathInputEvent::MouseEventEx(pdu) => InputEvent::MouseX(*pdu),
+        FastPathInputEvent::MouseEventRel(pdu) => InputEvent::MouseRel(*pdu),
+        FastPathInputEvent::SyncEvent(flags) => InputEvent::Sync(SyncPdu {
+            flags: SyncToggleFlags::from_bits_retain(u32::from(flags.bits())),
+        }),
+        FastPathInputEvent::QoeEvent(_) => return None,
+    })
+}
+
 fn to_bulk_compression_type(compression_type: CompressionType) -> BulkCompressionType {
     match compression_type {
         CompressionType::K8 => BulkCompressionType::Rdp4,
@@ -52,6 +97,8 @@ pub struct ActiveStage {
     window_support_level: Option<WindowSupportLevel>,
     graphics_output_needs_full_refresh: bool,
     damage_regions: Vec<InclusiveRectangle>,
+    /// Standard RDP Security with RC4, when it protects the connection.
+    security: Option<SecurityContext>,
 }
 
 /// Builder for [`ActiveStage`].
@@ -110,6 +157,7 @@ impl ActiveStageBuilder {
             window_support_level: None,
             graphics_output_needs_full_refresh: false,
             damage_regions: Vec::new(),
+            security: None,
         }
     }
 }
@@ -119,6 +167,28 @@ fn new_bulk_decompressor(compression_type: Option<CompressionType>) -> Option<Bu
 }
 
 impl ActiveStage {
+    /// Applies Standard RDP Security with RC4 ([MS-RDPBCGR] 5.3) to every frame this stage
+    /// receives and produces.
+    ///
+    /// Pass `ConnectionResult::security_context` of `ironrdp-connector` before the first frame is
+    /// processed. Incoming frames are decrypted and verified by [`Self::process`]; the frames
+    /// returned by every encoding method of this type are already encrypted, including the
+    /// fast-path input. Frames built by other means (for example with `encode_static` on a
+    /// separate buffer) must not be sent through a second layer of protection.
+    pub fn set_security_context(&mut self, security: Option<SecurityContext>) {
+        self.x224_processor.set_security_context(security.clone());
+        self.security = security;
+    }
+
+    fn seal_response(&self, frames: Vec<u8>) -> SessionResult<Vec<u8>> {
+        match &self.security {
+            Some(security) => security
+                .seal_frames(&frames, false)
+                .map_err(|source| SessionError::custom("standard RDP security", source)),
+            None => Ok(frames),
+        }
+    }
+
     pub fn update_mouse_pos(&mut self, x: u16, y: u16) {
         self.fast_path_processor.update_mouse_pos(x, y);
     }
@@ -155,12 +225,56 @@ impl ActiveStage {
             // PERF: unnecessary copy
             let fastpath_input = FastPathInput::new(event_chunk.to_vec()).map_err(SessionError::decode)?;
             let frame = ironrdp_core::encode_vec(&fastpath_input).map_err(SessionError::encode)?;
+            let frame = match &self.security {
+                Some(security) => security
+                    .seal_fast_path_input(&frame)
+                    .map_err(|source| SessionError::custom("standard RDP security", source))?,
+                None => frame,
+            };
             output.push(ActiveStageOutput::ResponseFrame(frame));
         }
 
+        self.render_pointer(image, events, &mut output)?;
+        Ok(output)
+    }
+
+    /// Sends input as slow-path Input Event PDUs ([MS-RDPBCGR] 2.2.8.1.1.3), for servers that do
+    /// not advertise fast-path input. Events with no slow-path form (QoE timestamps) are dropped.
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/5073f4ed-1e93-45e1-b039-6e30c385867c
+    pub fn process_slowpath_input(
+        &mut self,
+        image: &mut DecodedImage,
+        events: &[FastPathInputEvent],
+    ) -> SessionResult<Vec<ActiveStageOutput>> {
+        self.damage_regions.clear();
+        if events.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let slow_events = events.iter().filter_map(slow_path_input_event).collect::<Vec<_>>();
+        let mut output = Vec::with_capacity(slow_events.len().div_ceil(FastPathInput::MAX_EVENTS) + 1);
+
+        for chunk in slow_events.chunks(FastPathInput::MAX_EVENTS) {
+            let mut frame = WriteBuf::new();
+            self.x224_processor
+                .encode_static(&mut frame, ShareDataPdu::Input(InputEventPdu(chunk.to_vec())))?;
+            output.push(ActiveStageOutput::ResponseFrame(frame.into_inner()));
+        }
+
+        self.render_pointer(image, events, &mut output)?;
+        Ok(output)
+    }
+
+    fn render_pointer(
+        &mut self,
+        image: &mut DecodedImage,
+        events: &[FastPathInputEvent],
+        output: &mut Vec<ActiveStageOutput>,
+    ) -> SessionResult<()> {
         // If pointer rendering is disabled - we can skip the rest
         if !self.enable_server_pointer {
-            return Ok(output);
+            return Ok(());
         }
 
         // If mouse was moved by client - we should update framebuffer to reflect new
@@ -173,7 +287,7 @@ impl ActiveStage {
 
         let (mouse_x, mouse_y) = match mouse_pos {
             Some(mouse_pos) => mouse_pos,
-            None => return Ok(output),
+            None => return Ok(()),
         };
 
         // Graphics update is only sent when update is visually changed the framebuffer
@@ -182,7 +296,7 @@ impl ActiveStage {
             output.push(ActiveStageOutput::GraphicsUpdate(rect));
         }
 
-        Ok(output)
+        Ok(())
     }
 
     /// Process a frame received from the server.
@@ -202,18 +316,33 @@ impl ActiveStage {
         received_at: Option<MonotonicInstant>,
     ) -> SessionResult<Vec<ActiveStageOutput>> {
         self.damage_regions.clear();
+
+        let unsealed;
+        let frame = match &self.security {
+            Some(security) => {
+                unsealed = security
+                    .unseal_frame(frame)
+                    .map_err(|source| SessionError::custom("standard RDP security", source))?;
+                &*unsealed
+            }
+            None => frame,
+        };
+
         let (mut stage_outputs, processor_updates) = match action {
             Action::FastPath => {
-                // Fast-path frames carry no security flags or data signature: IronRDP supports
-                // Enhanced RDP Security, and Standard RDP Security only at ENCRYPTION_LEVEL_NONE.
-                // The continuous bandwidth count therefore includes the entire frame.
+                // Fast-path frames carry no security flags or data signature with Enhanced RDP
+                // Security and Standard RDP Security at ENCRYPTION_LEVEL_NONE, and the flags of
+                // Standard RDP Security with RC4 are removed above. The continuous bandwidth
+                // count therefore includes the entire frame.
                 self.x224_processor.record_bandwidth_bytes(frame.len());
                 let mut output = WriteBuf::new();
                 let processor_updates =
                     self.fast_path_processor
                         .process(image, frame, &mut output, &mut self.bulk_decompressor)?;
                 (
-                    vec![ActiveStageOutput::ResponseFrame(output.into_inner())],
+                    vec![ActiveStageOutput::ResponseFrame(
+                        self.seal_response(output.into_inner())?,
+                    )],
                     processor_updates,
                 )
             }
@@ -1312,6 +1441,73 @@ mod tests {
                 .x224_processor
                 .encode_multitransport_response(&response)
                 .expect("encode through X.224 processor")
+        );
+    }
+
+    #[test]
+    fn slowpath_input_encodes_share_data_input_pdu() {
+        use ironrdp_core::Decode as _;
+        use ironrdp_pdu::input::fast_path::SynchronizeFlags;
+        use ironrdp_pdu::input::scan_code::KeyboardFlags as ScanFlags;
+        use ironrdp_pdu::input::sync::SyncToggleFlags;
+        use ironrdp_pdu::input::{ScanCodePdu, SyncPdu};
+        use ironrdp_pdu::mcs::SendDataRequest;
+        use ironrdp_pdu::rdp::headers::{ShareControlHeader, ShareControlPdu};
+        use ironrdp_pdu::x224::X224;
+
+        let mut stage = ActiveStageBuilder {
+            static_channels: StaticChannelSet::new(),
+            user_channel_id: 1001,
+            io_channel_id: 1003,
+            message_channel_id: None,
+            share_id: 7,
+            compression_type: None,
+            enable_server_pointer: false,
+            pointer_software_rendering: false,
+        }
+        .build();
+        let mut image = DecodedImage::new(PixelFormat::RgbA32, 8, 8);
+        let mouse = MousePdu {
+            flags: PointerFlags::MOVE,
+            number_of_wheel_rotation_units: 0,
+            x_position: 3,
+            y_position: 4,
+        };
+        let events = [
+            FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE | KeyboardFlags::EXTENDED, 0x1d),
+            FastPathInputEvent::QoeEvent(1),
+            FastPathInputEvent::MouseEvent(mouse),
+            FastPathInputEvent::SyncEvent(SynchronizeFlags::NUM_LOCK),
+        ];
+
+        let output = stage.process_slowpath_input(&mut image, &events).unwrap();
+        let [ActiveStageOutput::ResponseFrame(frame)] = output.as_slice() else {
+            panic!("expected one slow-path input frame");
+        };
+
+        let request = X224::<SendDataRequest<'_>>::decode(&mut ReadCursor::new(frame)).unwrap().0;
+        assert_eq!(request.initiator_id, 1001);
+        assert_eq!(request.channel_id, 1003);
+        let header = ShareControlHeader::decode(&mut ReadCursor::new(&request.user_data)).unwrap();
+        assert_eq!(header.share_id, 7);
+        let ShareControlPdu::Data(data) = header.share_control_pdu else {
+            panic!("expected a Share Data PDU");
+        };
+        let ShareDataPdu::Input(input) = data.share_data_pdu else {
+            panic!("expected an Input PDU");
+        };
+        assert_eq!(
+            input.0,
+            vec![
+                InputEvent::ScanCode(ScanCodePdu {
+                    flags: ScanFlags::RELEASE | ScanFlags::EXTENDED,
+                    key_code: 0x1d,
+                }),
+                InputEvent::Mouse(mouse),
+                InputEvent::Sync(SyncPdu {
+                    flags: SyncToggleFlags::NUM_LOCK,
+                }),
+            ]
         );
     }
 
